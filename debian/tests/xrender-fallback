@@ -1,0 +1,254 @@
+#!/usr/bin/python3
+"""On an X server without 3D, init runs picom with the xrender backend. Its
+windows must stay painted: run init under Xvfb (whose Render path is the X
+server's software one, as in a VM without 3D) with i3 tiling three windows
+over a wallpaper, then move the focus between them and open and close a
+floating window, as a launcher does. After each step, every window must
+show its own colour again, not the wallpaper.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+from Xlib import X, Xatom, display as xdisplay
+
+CONFIG = "/etc/regolith/picom/config"
+INIT = "/usr/share/regolith-compositor/init"
+WIDTH, HEIGHT = 1280, 800
+WALLPAPER = (0, 200, 0)
+COLOURS = {"left": (220, 30, 30), "middle": (30, 30, 220), "right": (240, 240, 240)}
+ROUNDS = 6
+SETTLE = 0.4      # a step passes once every window looked right this long
+DEADLINE = 4.0    # and fails if one still looks wrong after this long
+
+tmp = os.environ.get("AUTOPKGTEST_TMP") or tempfile.mkdtemp()
+home = os.path.join(tmp, "home")
+os.makedirs(home, exist_ok=True)
+procs = []
+
+
+def log_path(name):
+    return os.path.join(tmp, name + ".log")
+
+
+def spawn(name, *cmd, **kw):
+    out = open(log_path(name), "w")
+    p = subprocess.Popen(list(cmd), stdout=out, stderr=subprocess.STDOUT, **kw)
+    procs.append(p)
+    return p
+
+
+def wait_for(pred, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def fail(msg, *logs):
+    print("FAIL: " + msg)
+    for name in logs:
+        print("---- %s" % log_path(name))
+        with open(log_path(name), errors="replace") as f:
+            print("".join(f.readlines()[-20:]), end="")
+    sys.exit(1)
+
+
+def start_xvfb():
+    r, w = os.pipe()
+    spawn("xvfb", "Xvfb", "-displayfd", str(w), "-screen", "0",
+          "%dx%dx24" % (WIDTH, HEIGHT), "+extension", "GLX",
+          "+extension", "Composite", "-nolisten", "tcp", "-noreset",
+          pass_fds=(w,))
+    os.close(w)
+    number = b""
+    # Xvfb writes the number and the newline separately; read both.
+    while not number.endswith(b"\n"):
+        chunk = os.read(r, 16)
+        if not chunk:
+            break
+        number += chunk
+    os.close(r)
+    if not number.strip():
+        fail("Xvfb did not start", "xvfb")
+    return ":" + number.decode().strip()
+
+
+def main():
+    env = dict(os.environ, DISPLAY=start_xvfb(), HOME=home)
+    env.pop("XDG_RUNTIME_DIR", None)
+    os.environ.update(env)
+
+    diag = subprocess.run(["picom", "--config", CONFIG, "--diagnostics"],
+                          env=env, capture_output=True, text=True).stdout
+    print("picom %s, diagnostics:" % subprocess.run(
+        ["picom", "--version"], capture_output=True, text=True).stdout.strip())
+    print("".join("    " + line + "\n" for line in diag.splitlines()
+                  if line.startswith("*")), end="")
+    if "* Accelerated: 0" not in diag:
+        print("SKIP: picom does not report an unaccelerated renderer here,"
+              " so init keeps the configured backend")
+        sys.exit(77)
+
+    d = xdisplay.Display(env["DISPLAY"])
+    scr = d.screen()
+    root = scr.root
+
+    def pixel(rgb):
+        return scr.default_colormap.alloc_color(*(c * 257 for c in rgb)).pixel
+
+    # A wallpaper as feh and hsetroot set it, which picom paints behind windows.
+    pm = root.create_pixmap(WIDTH, HEIGHT, scr.root_depth)
+    pm.fill_rectangle(pm.create_gc(foreground=pixel(WALLPAPER)), 0, 0, WIDTH, HEIGHT)
+    for name in ("_XROOTPMAP_ID", "_XSETROOT_ID"):
+        root.change_property(d.intern_atom(name), Xatom.PIXMAP, 32, [pm.id])
+    root.change_attributes(background_pixmap=pm.id)
+    root.clear_area()
+    # An X resource database, as in a Regolith session (xrescat needs one).
+    root.change_property(d.intern_atom("RESOURCE_MANAGER"), Xatom.STRING, 8,
+                         b"regolith.test:\t1\n")
+    d.sync()
+
+    i3conf = os.path.join(tmp, "i3.conf")
+    with open(i3conf, "w") as f:
+        # Without the first line, i3 4.23 takes this for a v3 config.
+        f.write("# i3 config file (v4)\n"
+                "default_border pixel 1\n"
+                "gaps inner 6\n"
+                "focus_follows_mouse no\n"
+                'for_window [title="^overlay$"] floating enable, move position center\n')
+    spawn("i3", "i3", "-c", i3conf)
+    if not wait_for(lambda: subprocess.run(["i3-msg", "-q", "nop"], stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL).returncode == 0, 15):
+        fail("i3 did not start", "i3")
+
+    picom = spawn("picom", INIT, "--foreground")
+    cm = d.intern_atom("_NET_WM_CM_S%d" % d.get_default_screen())
+    cmdline = []
+
+    def compositing():
+        # init execs picom once its own probe (picom --diagnostics, which
+        # takes the compositor selection for a moment too) has finished.
+        nonlocal cmdline
+        if picom.poll() is not None:
+            return False
+        try:
+            with open("/proc/%d/cmdline" % picom.pid) as f:
+                cmdline = f.read().split("\0")
+        except OSError:
+            return False
+        return cmdline[0] == "/usr/bin/picom" and d.get_selection_owner(cm) != X.NONE
+    if not wait_for(compositing, 15):
+        fail("init did not start picom compositing", "picom")
+    print("init ran: %s" % " ".join(cmdline).strip())
+    if "xrender" not in cmdline:
+        fail("init did not switch picom to the xrender backend without 3D", "picom")
+
+    wins = {}
+    for name, rgb in COLOURS.items():
+        w = root.create_window(0, 0, 300, 300, 0, scr.root_depth,
+                               background_pixel=pixel(rgb))
+        w.set_wm_name(name)
+        w.set_wm_class(name, "XrenderFallback")
+        w.map()
+        d.sync()
+        wins[name] = w
+        time.sleep(0.2)   # map them one by one so i3 tiles them in order
+
+    def points():
+        for name, w in wins.items():
+            g = w.get_geometry()
+            t = w.translate_coords(root, 0, 0)
+            x, y = -t.x, -t.y
+            # the centre (under the floating window) and a corner (not under it)
+            yield name, x + g.width // 2, y + g.height // 2
+            yield name, x + 20, y + 20
+
+    def near(a, b):
+        return all(abs(p - q) <= 24 for p, q in zip(a, b))
+
+    def wrong():
+        bad = []
+        for name, x, y in points():
+            data = root.get_image(x, y, 1, 1, X.ZPixmap, 0xFFFFFFFF).data
+            got = (data[2], data[1], data[0])
+            if not near(got, COLOURS[name]):
+                what = "wallpaper" if near(got, WALLPAPER) else "rgb%s" % (got,)
+                bad.append("%s window at %d,%d shows %s" % (name, x, y, what))
+        return bad
+
+    def settled():
+        """Wait until every window has looked right for SETTLE seconds.
+        Returns what still looked wrong at DEADLINE, or []."""
+        end = time.monotonic() + DEADLINE
+        good_since = None
+        while True:
+            bad = wrong()
+            now = time.monotonic()
+            if bad:
+                good_since = None
+                if now >= end:
+                    return bad
+            else:
+                good_since = good_since or now
+                if now - good_since >= SETTLE:
+                    return []
+            time.sleep(0.03)
+
+    def i3(*cmd):
+        subprocess.run(["i3-msg", "-q"] + list(cmd), check=True)
+
+    failures = []
+
+    def step(label):
+        bad = settled()
+        print("%s: %s" % ("FAIL" if bad else "ok", label))
+        for b in bad:
+            print("    " + b)
+        if bad:
+            failures.append(label)
+
+    step("three tiled windows painted")
+    for n in range(1, ROUNDS + 1):
+        # The windows' dimming changes on each focus move.
+        for target in ("left", "right", "middle"):
+            i3('[title="^%s$"] focus' % target)
+            step("round %d: focus moved to the %s window" % (n, target))
+        overlay = root.create_window(0, 0, 500, 300, 0, scr.root_depth,
+                                     background_pixel=pixel((240, 200, 0)))
+        overlay.set_wm_name("overlay")
+        overlay.map()
+        d.sync()
+
+        def overlay_shown():
+            data = root.get_image(WIDTH // 2, HEIGHT // 2, 1, 1, X.ZPixmap, 0xFFFFFFFF).data
+            return near((data[2], data[1], data[0]), (240, 200, 0))
+        if not wait_for(overlay_shown, DEADLINE):
+            fail("the floating window was never shown", "picom", "i3")
+        time.sleep(0.2)
+        overlay.destroy()
+        d.sync()
+        step("round %d: a floating window closed" % n)
+
+    if picom.poll() is not None:
+        fail("picom exited", "picom")
+    if failures:
+        fail("%d of %d steps left a window showing the wallpaper"
+             % (len(failures), 1 + 4 * ROUNDS), "picom")
+    print("ok: every window stayed painted through %d steps" % (1 + 4 * ROUNDS))
+
+
+try:
+    main()
+finally:
+    for p in reversed(procs):
+        p.terminate()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()

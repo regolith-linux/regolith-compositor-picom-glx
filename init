@@ -26,11 +26,18 @@ picom_config() {
 # nothing (yshui/picom#1030). Use the xrender backend there. Prints the extra
 # picom arguments; set regolith.compositor.picom.software_fallback to false
 # to keep the configured backend.
+#
+# Without 3D the X server also draws Render requests in software, and there
+# picom 12 and 13's xrender backend clears more of the screen than was damaged
+# without repainting it: a window next to a change (a focus change, a closed
+# menu or dialog) is left showing the wallpaper. --no-use-damage repaints the
+# whole screen on each change instead. Drop it once the distribution's picom
+# has the fix (yshui/picom#1551).
 picom_args() {
   [[ "$(xrescat regolith.compositor.picom.software_fallback true)" == "true" ]] || return 0
   if /usr/bin/picom --config "$1" --diagnostics 2>/dev/null \
       | grep -q '^\* Accelerated: 0'; then
-    echo "--backend xrender"
+    echo "--backend xrender --no-use-damage"
   fi
 }
 
