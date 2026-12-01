@@ -4,7 +4,8 @@
 # manager and the first session's picom alone: no systemctl calls, the
 # service's environment file untouched, and only the picom on the session's
 # own display replaced. Without the variable it still hands the display to
-# the service and replaces every picom of the user, as before.
+# the service and replaces every picom of the user, as before, except the
+# standalone session's.
 #
 # The first session is a picom on one Xvfb display, with an environment file
 # naming that display; the standalone session runs init for a second display.
@@ -93,7 +94,7 @@ run_init() { # run_init <log> [VAR=value...]
     local log=$1
     shift
     : > "$log"
-    env "$@" STUB_LOG="$log" XDG_RUNTIME_DIR="$run" PATH="$stub:$PATH" DISPLAY=":$second" \
+    env STUB_LOG="$log" XDG_RUNTIME_DIR="$run" PATH="$stub:$PATH" DISPLAY=":$second" "$@" \
         timeout 30 /usr/share/regolith-compositor/init > "$log.out" 2>&1 || echo "init exited $?" >> "$log"
     sleep 2
 }
@@ -122,17 +123,22 @@ check "standalone reload: the session's picom is replaced by one new picom ($sec
 check "standalone reload: the service's environment file is untouched" \
     cmp -s "$tmp/env-before" "$run/regolith-compositor-picom.env"
 
-# Without the variable: unchanged, the service gets this display and every
-# picom of the user is replaced. Leave both test picoms running so we prove
-# init stops both; unrelated leftovers from earlier tests do not count.
-run_init "$tmp/managed.log"
+# Without the variable (the first session's init, on a reload or restart of
+# its i3): the service gets this display and every picom of the user is
+# replaced, as before, except the standalone session's. Unrelated leftovers
+# from earlier tests do not count.
+check "standalone: the session's picom still runs before the first session's reload" \
+    kill -0 "$replaced"
+run_init "$tmp/managed.log" DISPLAY=":$first"
 check "managed: init stops and starts the service, as before" \
     sh -c "grep -qx 'systemctl --user stop regolith-compositor-picom.service' '$tmp/managed.log' \
            && grep -qx 'systemctl --user start regolith-compositor-picom.service' '$tmp/managed.log'"
-check "managed: init writes this display into the service's environment file, as before" \
-    grep -qx "DISPLAY=:$second" "$run/regolith-compositor-picom.env"
-check "managed: init replaces the picoms on both test displays, as before" \
-    test -z "$(picom_on ":$first")$(picom_on ":$second")"
+check "managed: init writes its display into the service's environment file, as before" \
+    grep -qx "DISPLAY=:$first" "$run/regolith-compositor-picom.env"
+check "managed: init replaces the user's other picom, as before" \
+    test -z "$(picom_on ":$first")"
+check "managed: the standalone session's picom keeps running, the same process" \
+    test "$(picom_on ":$second")" = "$replaced"
 
 if [ "$fail" != 0 ]; then
     for f in "$tmp"/*.log "$tmp"/*.out; do
