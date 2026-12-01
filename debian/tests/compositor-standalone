@@ -28,7 +28,7 @@ pids=()
 # shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
     for p in $(pgrep -u "$(id -u)" -x picom || true); do
-        if tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "TEST_TMP=$tmp"; then
+        if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "TEST_TMP=$tmp"; then
             kill "$p" 2>/dev/null || true
         fi
     done
@@ -58,10 +58,12 @@ for d in "$first" "$second"; do
 done
 export TEST_TMP=$tmp
 
-# picom processes of this user whose DISPLAY is <display>
+# Live picom processes of this user whose DISPLAY is <display>. Earlier
+# tests may leave processes (including zombies with unreadable environ) in
+# the same testbed; only the two displays allocated here belong to this test.
 picom_on() {
     for p in $(pgrep -u "$(id -u)" -x picom || true); do
-        if tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qxF "DISPLAY=$1"; then
+        if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "DISPLAY=$1"; then
             echo "$p"
         fi
     done
@@ -121,16 +123,16 @@ check "standalone reload: the service's environment file is untouched" \
     cmp -s "$tmp/env-before" "$run/regolith-compositor-picom.env"
 
 # Without the variable: unchanged, the service gets this display and every
-# picom of the user is replaced
-for p in $(picom_on ":$second"); do kill "$p"; done
+# picom of the user is replaced. Leave both test picoms running so we prove
+# init stops both; unrelated leftovers from earlier tests do not count.
 run_init "$tmp/managed.log"
 check "managed: init stops and starts the service, as before" \
     sh -c "grep -qx 'systemctl --user stop regolith-compositor-picom.service' '$tmp/managed.log' \
            && grep -qx 'systemctl --user start regolith-compositor-picom.service' '$tmp/managed.log'"
 check "managed: init writes this display into the service's environment file, as before" \
     grep -qx "DISPLAY=:$second" "$run/regolith-compositor-picom.env"
-check "managed: init replaces every picom of the user, as before" \
-    sh -c "! kill -0 $first_picom 2>/dev/null"
+check "managed: init replaces the picoms on both test displays, as before" \
+    test -z "$(picom_on ":$first")$(picom_on ":$second")"
 
 if [ "$fail" != 0 ]; then
     for f in "$tmp"/*.log "$tmp"/*.out; do
