@@ -12,7 +12,7 @@
 # which belongs to the first session) leaves the service and its environment
 # file alone, and replaces only the picom on its own display. Its picom is
 # started as a daemon, with the session's environment, so it is stopped with
-# the session.
+# the session. The first session's init, in turn, leaves that picom alone.
 #
 # init --foreground runs picom in the foreground (used by the service).
 
@@ -65,17 +65,18 @@ fi
 # left, so a picom that ignores SIGTERM can't block startup either.
 # In a standalone session, the user's picom on another display belongs to
 # another session of the user: replace only the one whose DISPLAY is ours.
+# Outside one, a picom started by a standalone session is that session's:
+# leave it.
 own_picom() {
-  local pid
-  if [[ -z "$standalone" ]]; then
-    pgrep -u "$(id -u)" -x picom
-    return
-  fi
+  local pid environ
   for pid in $(pgrep -u "$(id -u)" -x picom); do
-    if tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" \
-        | grep -qxF "DISPLAY=${DISPLAY-}"; then
-      echo "$pid"
+    environ=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ")
+    if [[ -n "$standalone" ]]; then
+      grep -qxF "DISPLAY=${DISPLAY-}" <<< "$environ" || continue
+    else
+      grep -qxF "REGOLITH_SESSION_MODE=standalone" <<< "$environ" && continue
     fi
+    echo "$pid"
   done
 }
 
