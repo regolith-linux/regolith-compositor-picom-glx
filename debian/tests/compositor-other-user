@@ -36,7 +36,7 @@ root_picom=$!
 echo "root picom: $root_picom"
 
 rc=0
-setpriv --reuid=nobody --regid=nogroup --clear-groups \
+setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups \
     env -i PATH="$PATH" HOME=/nonexistent DISPLAY=:92 \
     timeout 20 /usr/share/regolith-compositor/init > "$tmp/init.log" 2>&1 || rc=$?
 sleep 2
