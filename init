@@ -7,6 +7,13 @@
 # regolith-compositor-picom.service, which starts it again if it crashes.
 # Without one, picom is started as a daemon as before.
 #
+# A standalone Regolith session (REGOLITH_SESSION_MODE=standalone: a second
+# session of a user who is already logged in, run outside the user manager,
+# which belongs to the first session) leaves the service and its environment
+# file alone, and replaces only the picom on its own display. Its picom is
+# started as a daemon, with the session's environment, so it is stopped with
+# the session. The first session's init, in turn, leaves that picom alone.
+#
 # init --foreground runs picom in the foreground (used by the service).
 
 UNIT=regolith-compositor-picom.service
@@ -40,8 +47,13 @@ if [[ "${1-}" == "--foreground" ]]; then
   exec /usr/bin/picom --config "$config" $(picom_args "$config")
 fi
 
+standalone=
+if [[ "${REGOLITH_SESSION_MODE-}" == "standalone" ]]; then
+  standalone=1
+fi
+
 use_unit=
-if [[ -n "${XDG_RUNTIME_DIR-}" && -n "${DISPLAY-}" ]] \
+if [[ -z "$standalone" && -n "${XDG_RUNTIME_DIR-}" && -n "${DISPLAY-}" ]] \
     && systemctl --user cat "$UNIT" >/dev/null 2>&1; then
   use_unit=1
   systemctl --user stop "$UNIT"
@@ -51,8 +63,21 @@ fi
 # the machine) can't be signalled and is not ours to replace; waiting for it
 # to exit would never end. Give up waiting after 5 seconds and kill what is
 # left, so a picom that ignores SIGTERM can't block startup either.
+# In a standalone session, the user's picom on another display belongs to
+# another session of the user: replace only the one whose DISPLAY is ours.
+# Outside one, a picom started by a standalone session is that session's:
+# leave it.
 own_picom() {
-  pgrep -u "$(id -u)" -x picom
+  local pid environ
+  for pid in $(pgrep -u "$(id -u)" -x picom); do
+    environ=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ")
+    if [[ -n "$standalone" ]]; then
+      grep -qxF "DISPLAY=${DISPLAY-}" <<< "$environ" || continue
+    else
+      grep -qxF "REGOLITH_SESSION_MODE=standalone" <<< "$environ" && continue
+    fi
+    echo "$pid"
+  done
 }
 
 compositor_PID=$(own_picom)
