@@ -35,3 +35,16 @@ Depends: regolith-compositor-picom-glx,
          xrescat,
          xvfb
 Restrictions: needs-root, allow-stderr
+
+Tests: xrender-fallback
+Depends: regolith-compositor-picom-glx,
+         i3-wm,
+         libegl-mesa0,
+         libegl1,
+         libgl1-mesa-dri,
+         picom,
+         python3,
+         python3-xlib,
+         xrescat,
+         xvfb
+Restrictions: allow-stderr, skippable
