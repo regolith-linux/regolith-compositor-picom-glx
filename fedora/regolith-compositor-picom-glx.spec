@@ -14,6 +14,7 @@ BuildRequires:  make
 Requires:       picom
 Requires:       procps-ng
 Provides:       regolith-compositor
+Conflicts:      regolith-compositor
 
 %description
 Default configuration for Regolith compositor using picom compositor
@@ -30,10 +31,12 @@ before name change, and using the glx backend.
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
 
 %files
+%dir /etc/regolith
+%dir /usr/share/regolith-compositor
 %config(noreplace) /etc/regolith/picom
 /usr/lib/systemd/user/regolith-compositor-picom.service
 /usr/share/regolith-compositor/init
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 1.4.1-1
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 1.4.1-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
