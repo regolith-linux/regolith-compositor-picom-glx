@@ -1,0 +1,149 @@
+#!/bin/bash
+# In a standalone Regolith session (REGOLITH_SESSION_MODE=standalone, a second
+# session of a user who is already logged in), init must leave the user
+# manager and the first session's picom alone: no systemctl calls, the
+# service's environment file untouched, and only the picom on the session's
+# own display replaced. Without the variable it still hands the display to
+# the service and replaces every picom of the user, as before, except the
+# standalone session's.
+#
+# The first session is a picom on one Xvfb display, with an environment file
+# naming that display; the standalone session runs init for a second display.
+# A stub systemctl records calls and reports that the unit is installed.
+set -eu
+
+tmp=${AUTOPKGTEST_TMP:-$(mktemp -d)}
+stub=$tmp/stub
+run=$tmp/run
+mkdir -p "$stub" "$run"
+chmod 700 "$run"
+cat > "$stub/systemctl" <<'STUB'
+#!/bin/sh
+echo "systemctl $*" >> "$STUB_LOG"
+exit 0
+STUB
+chmod +x "$stub/systemctl"
+fail=0
+pids=()
+
+# shellcheck disable=SC2329 # run by the EXIT trap
+cleanup() {
+    for p in $(pgrep -u "$(id -u)" -x picom || true); do
+        if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "TEST_TMP=$tmp"; then
+            kill "$p" 2>/dev/null || true
+        fi
+    done
+    kill "${pids[@]}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# Two free displays; a non-root Xvfb in a container may only have the
+# abstract socket, so wait for it with xset.
+free_display() {
+    local n=$1
+    while [ -e "/tmp/.X$n-lock" ]; do n=$((n + 1)); done
+    echo "$n"
+}
+first=$(free_display 81)
+Xvfb ":$first" -screen 0 1280x800x24 +extension GLX +extension Composite -ac -noreset -nolisten tcp \
+    > "$tmp/xvfb-first.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 50); do xset -display ":$first" q > /dev/null 2>&1 && break; sleep .1; done
+second=$(free_display $((first + 1)))
+Xvfb ":$second" -screen 0 1280x800x24 +extension GLX +extension Composite -ac -noreset -nolisten tcp \
+    > "$tmp/xvfb-second.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 50); do xset -display ":$second" q > /dev/null 2>&1 && break; sleep .1; done
+for d in "$first" "$second"; do
+    echo "regolith.test: 1" | DISPLAY=":$d" xrdb -nocpp -merge
+done
+export TEST_TMP=$tmp
+
+# Live picom processes of this user whose DISPLAY is <display>. Earlier
+# tests may leave processes (including zombies with unreadable environ) in
+# the same testbed; only the two displays allocated here belong to this test.
+picom_on() {
+    for p in $(pgrep -u "$(id -u)" -x picom || true); do
+        if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "DISPLAY=$1"; then
+            echo "$p"
+        fi
+    done
+}
+
+check() { # check <description> <command...>
+    local d=$1
+    shift
+    if "$@"; then
+        echo "ok: $d"
+    else
+        echo "FAIL: $d"
+        fail=1
+    fi
+}
+
+# The first session: its picom, and the service's environment file
+DISPLAY=":$first" picom --config /etc/regolith/picom/config --backend xrender --daemon \
+    > "$tmp/picom-first.log" 2>&1
+sleep 1
+first_picom=$(picom_on ":$first")
+echo "first session's picom on :$first: $first_picom"
+printf 'DISPLAY=:%s\n' "$first" > "$run/regolith-compositor-picom.env"
+cp "$run/regolith-compositor-picom.env" "$tmp/env-before"
+
+run_init() { # run_init <log> [VAR=value...]
+    local log=$1
+    shift
+    : > "$log"
+    env STUB_LOG="$log" XDG_RUNTIME_DIR="$run" PATH="$stub:$PATH" DISPLAY=":$second" "$@" \
+        timeout 30 /usr/share/regolith-compositor/init > "$log.out" 2>&1 || echo "init exited $?" >> "$log"
+    sleep 2
+}
+
+# Standalone session: start
+run_init "$tmp/standalone-1.log" REGOLITH_SESSION_MODE=standalone REGOLITH_SESSION_DIR="$tmp/session"
+check "standalone: init makes no systemctl calls" test ! -s "$tmp/standalone-1.log"
+check "standalone: the service's environment file is untouched" \
+    cmp -s "$tmp/env-before" "$run/regolith-compositor-picom.env"
+check "standalone: the first session's picom keeps running" kill -0 "$first_picom"
+second_picom=$(picom_on ":$second")
+check "standalone: one picom runs on the session's display ($second_picom)" \
+    test "$(echo "$second_picom" | wc -w)" = 1
+check "standalone: it carries the session's environment" \
+    sh -c "tr '\0' '\n' < /proc/$second_picom/environ | grep -qxF 'REGOLITH_SESSION_DIR=$tmp/session'"
+
+# Standalone session: a reload or restart of i3 runs init again
+run_init "$tmp/standalone-2.log" REGOLITH_SESSION_MODE=standalone REGOLITH_SESSION_DIR="$tmp/session"
+check "standalone reload: init makes no systemctl calls" test ! -s "$tmp/standalone-2.log"
+check "standalone reload: the first session's picom keeps running" kill -0 "$first_picom"
+check "standalone reload: the first session's picom is the same process" \
+    test "$(picom_on ":$first")" = "$first_picom"
+replaced=$(picom_on ":$second")
+check "standalone reload: the session's picom is replaced by one new picom ($second_picom -> $replaced)" \
+    sh -c "test '$(echo "$replaced" | wc -w)' = 1 && test '$replaced' != '$second_picom'"
+check "standalone reload: the service's environment file is untouched" \
+    cmp -s "$tmp/env-before" "$run/regolith-compositor-picom.env"
+
+# Without the variable (the first session's init, on a reload or restart of
+# its i3): the service gets this display and every picom of the user is
+# replaced, as before, except the standalone session's. Unrelated leftovers
+# from earlier tests do not count.
+check "standalone: the session's picom still runs before the first session's reload" \
+    kill -0 "$replaced"
+run_init "$tmp/managed.log" DISPLAY=":$first"
+check "managed: init stops and starts the service, as before" \
+    sh -c "grep -qx 'systemctl --user stop regolith-compositor-picom.service' '$tmp/managed.log' \
+           && grep -qx 'systemctl --user start regolith-compositor-picom.service' '$tmp/managed.log'"
+check "managed: init writes its display into the service's environment file, as before" \
+    grep -qx "DISPLAY=:$first" "$run/regolith-compositor-picom.env"
+check "managed: init replaces the user's other picom, as before" \
+    test -z "$(picom_on ":$first")"
+check "managed: the standalone session's picom keeps running, the same process" \
+    test "$(picom_on ":$second")" = "$replaced"
+
+if [ "$fail" != 0 ]; then
+    for f in "$tmp"/*.log "$tmp"/*.out; do
+        echo "--- $f"
+        cat "$f"
+    done
+fi
+exit $fail
