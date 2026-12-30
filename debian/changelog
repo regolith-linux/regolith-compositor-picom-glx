@@ -1,3 +1,19 @@
+regolith-compositor-picom-glx (1.4.2-1) focal; urgency=medium
+
+  [ Joseph Moon ]
+  * fedora: add generated Makefile with DESTDIR-aware install targets
+  * fedora: add generated RPM spec and COPR build entry point
+  * fix: stop picom aborting when the screen locks
+
+  [ rego-port-bot ]
+  * fix: keep windows painted with the xrender fallback
+  * fedora: build with Packit (PR checks, unstable on push, testing on release)
+
+  [ Carlos Fernandez ]
+  * fedora: regenerate packaging with the updated generator
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 30 Dec 2026 08:39:42 -0800
+
 regolith-compositor-picom-glx (1.4.1-1) focal; urgency=medium
 
   [ rego-port-bot ]
